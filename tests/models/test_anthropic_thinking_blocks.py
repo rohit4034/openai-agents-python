@@ -13,16 +13,27 @@ from __future__ import annotations
 from typing import Any, cast
 
 import httpx
+import litellm
+import pytest
 from litellm.llms.anthropic.chat.transformation import AnthropicConfig
-from litellm.types.utils import ModelResponse as LiteLLMModelResponse
+from litellm.types.utils import (
+    Choices,
+    Message,
+    ModelResponse,
+    ModelResponse as LiteLLMModelResponse,
+    Usage,
+)
 from openai.types.chat import ChatCompletionMessageToolCall
 from openai.types.chat.chat_completion_message_tool_call import Function
 
 from agents.extensions.models.litellm_model import (
     InternalChatCompletionMessage,
     LitellmConverter,
+    LitellmModel,
 )
+from agents.model_settings import ModelSettings
 from agents.models.chatcmpl_converter import Converter
+from agents.models.interface import ModelTracing
 
 
 def create_mock_anthropic_response_with_thinking() -> InternalChatCompletionMessage:
@@ -678,3 +689,56 @@ def test_thinking_blocks_do_not_leak_across_an_intervening_user_turn():
     assistant_messages = [msg for msg in messages if msg.get("role") == "assistant"]
     assert len(assistant_messages) == 1
     assert assistant_messages[0].get("content") == "an answer"
+
+
+@pytest.mark.allow_call_model_methods
+@pytest.mark.asyncio
+async def test_litellm_preserves_thinking_blocks_without_reasoning_effort(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Claude models that think adaptively need their blocks replayed even
+    when no reasoning effort was configured."""
+    thinking_blocks = [{"type": "thinking", "thinking": "", "signature": "Signature"}]
+    message = InternalChatCompletionMessage(
+        role="assistant",
+        content=None,
+        reasoning_content="",
+        thinking_blocks=thinking_blocks,
+        tool_calls=[
+            ChatCompletionMessageToolCall(
+                id="call_123",
+                type="function",
+                function=Function(name="get_weather", arguments='{"city": "Tokyo"}'),
+            )
+        ],
+    )
+    items: list[Any] = [
+        item.model_dump()
+        for item in Converter.message_to_output_items(
+            message,
+            provider_data={"model": "anthropic/claude-sonnet-5-6"},
+        )
+    ]
+    items.append({"type": "function_call_output", "call_id": "call_123", "output": "Sunny"})
+
+    captured: dict[str, Any] = {}
+
+    async def fake_acompletion(model, messages=None, **kwargs):
+        captured["messages"] = messages
+        choice = Choices(index=0, message=Message(role="assistant", content="ok"))
+        return ModelResponse(choices=[choice], usage=Usage(0, 0, 0))
+
+    monkeypatch.setattr(litellm, "acompletion", fake_acompletion)
+    await LitellmModel(model="anthropic/claude-sonnet-5-6").get_response(
+        system_instructions=None,
+        input=items,
+        model_settings=ModelSettings(),
+        tools=[],
+        output_schema=None,
+        handoffs=[],
+        tracing=ModelTracing.DISABLED,
+        previous_response_id=None,
+    )
+
+    assistant = next(m for m in captured["messages"] if m["role"] == "assistant")
+    assert assistant["thinking_blocks"] == thinking_blocks

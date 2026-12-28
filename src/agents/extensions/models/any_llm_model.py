@@ -899,12 +899,11 @@ class AnyLLMModel(Model):
         if prompt is not None:
             raise UserError("AnyLLMModel does not currently support prompt-managed requests.")
 
-        preserve_thinking_blocks = (
-            model_settings.reasoning is not None and model_settings.reasoning.effort is not None
-        )
+        # See LitellmModel: Claude models can think without a reasoning
+        # effort, and the converter only replays blocks to their origin model.
         converted_messages = Converter.items_to_messages(
             input,
-            preserve_thinking_blocks=preserve_thinking_blocks,
+            preserve_thinking_blocks=True,
             preserve_tool_output_all_content=True,
             model=self.model,
         )
