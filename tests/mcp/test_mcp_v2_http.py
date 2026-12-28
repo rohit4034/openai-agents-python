@@ -24,7 +24,7 @@ from agents.mcp.server import (
     _validated_v2_http_client_factory,
 )
 
-from .model_compat import Tool
+from .model_compat import CallToolResult, Tool
 
 pytestmark = pytest.mark.skipif(not MCP_V2, reason="MCP v2 HTTP behavior")
 httpx2 = pytest.importorskip("httpx2")
@@ -731,3 +731,89 @@ async def test_v2_streamable_http_preserves_outer_cancellation():
 
     assert len(clients) == 1
     assert clients[0].is_closed
+
+
+@pytest.mark.asyncio
+async def test_v2_streamable_http_recovers_after_network_error():
+    """One network error must not close the transport for later requests."""
+    from inspect import signature
+
+    from mcp.client.streamable_http import streamable_http_client
+
+    if "keep_open_on_network_error" not in signature(streamable_http_client).parameters:
+        pytest.skip("mcp version without keep_open_on_network_error")
+
+    async def list_tools(_context, _params) -> ListToolsResult:
+        return ListToolsResult(
+            tools=[Tool(name="echo", inputSchema={"type": "object", "properties": {}})]
+        )
+
+    async def call_tool(_context, _params) -> CallToolResult:
+        return CallToolResult(content=[TextContent(type="text", text="ok")])
+
+    def make_app():
+        return cast(Any, Server)(
+            "echo-server", on_list_tools=list_tools, on_call_tool=call_tool
+        ).streamable_http_app()
+
+    async def start(port: int = 0):
+        socket_ = socket.socket()
+        socket_.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        socket_.bind(("127.0.0.1", port))
+        socket_.listen()
+        uvicorn_server = uvicorn.Server(
+            uvicorn.Config(make_app(), log_level="error", lifespan="on", ws="none")
+        )
+        task = asyncio.create_task(uvicorn_server.serve(sockets=[socket_]))
+        while not uvicorn_server.started:
+            if task.done():
+                await task
+            await asyncio.sleep(0.01)
+        return uvicorn_server, task, socket_.getsockname()[1]
+
+    uvicorn_server, server_task, port = await start()
+    server = MCPServerStreamableHttp(
+        params={
+            "url": f"http://127.0.0.1:{port}/mcp",
+            "headers": {"Authorization": "Bearer secret-token"},
+        }
+    )
+    try:
+        async with server:
+            result = await server.call_tool("echo", {})
+            assert result.content[0].text == "ok"  # type: ignore[attr-defined]
+
+            uvicorn_server.should_exit = True
+            await server_task
+
+            with pytest.raises(UserError) as exc_info:
+                await server.call_tool("echo", {})
+            assert "secret-token" not in str(exc_info.value)
+            assert exc_info.value.__cause__ is None
+
+            uvicorn_server, server_task, _ = await start(port)
+            result = await server.call_tool("echo", {})
+            assert result.content[0].text == "ok"  # type: ignore[attr-defined]
+    finally:
+        uvicorn_server.should_exit = True
+        await server_task
+
+
+@pytest.mark.asyncio
+async def test_v2_streamable_http_connect_to_unreachable_server_is_user_error():
+    socket_ = socket.socket()
+    socket_.bind(("127.0.0.1", 0))
+    port = socket_.getsockname()[1]
+    socket_.close()
+
+    server = MCPServerStreamableHttp(
+        params={
+            "url": f"http://127.0.0.1:{port}/mcp",
+            "headers": {"Authorization": "Bearer secret-token"},
+        }
+    )
+    with pytest.raises(UserError, match="Could not reach the server") as exc_info:
+        await server.connect()
+    assert "secret-token" not in str(exc_info.value)
+    assert exc_info.value.__cause__ is None
+    await server.cleanup()

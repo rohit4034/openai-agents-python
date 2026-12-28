@@ -3,6 +3,7 @@ from __future__ import annotations
 from functools import cache
 from importlib import import_module
 from importlib.metadata import version
+from inspect import signature
 from typing import Any, cast
 
 from pydantic import AnyUrl, JsonValue
@@ -91,10 +92,16 @@ def streamable_http_client_v2(
     if not MCP_V2:  # pragma: no cover - guarded by the caller
         raise RuntimeError("MCP v2 transport requested with MCP v1 installed.")
     module = import_module("mcp.client.streamable_http")
+    kwargs: dict[str, Any] = {}
+    # Added in mcp 2.4.0: without it, one network error ends the transport
+    # and every later request fails until the server is reconnected.
+    if "keep_open_on_network_error" in signature(module.streamable_http_client).parameters:
+        kwargs["keep_open_on_network_error"] = True
     return module.streamable_http_client(
         url,
         http_client=http_client,
         terminate_on_close=terminate_on_close,
+        **kwargs,
     )
 
 

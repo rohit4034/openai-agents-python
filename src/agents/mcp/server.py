@@ -1253,19 +1253,38 @@ class _MCPServerWithClientSession(MCPServer, abc.ABC):
         self._tools_cache_generation += 1
         self._cache_dirty = True
 
-    def _extract_http_errors_from_exception(self, e: BaseException) -> list[Exception]:
-        """Extract all HTTP errors from an exception or nested ExceptionGroup."""
+    def _extract_http_errors_from_exception(
+        self, e: BaseException, _seen: set[int] | None = None
+    ) -> list[Exception]:
+        """Extract all HTTP errors from an exception or nested ExceptionGroup.
+
+        MCP v2 with `keep_open_on_network_error` reports a failed request as a
+        connection-closed MCP error whose `__cause__` is the HTTP error, so
+        follow the cause chain as well as exception groups.
+        """
+        if _seen is None:
+            _seen = set()
+        if id(e) in _seen:
+            return []
+        _seen.add(id(e))
+
         if _is_http_transport_error(e):
             assert isinstance(e, Exception)
             return [e]
 
+        http_errors: list[Exception] = []
         if isinstance(e, BaseExceptionGroup):
-            http_errors: list[Exception] = []
             for exc in e.exceptions:
-                http_errors.extend(self._extract_http_errors_from_exception(exc))
-            return http_errors
+                http_errors.extend(self._extract_http_errors_from_exception(exc, _seen))
+        if e.__cause__ is not None:
+            http_errors.extend(self._extract_http_errors_from_exception(e.__cause__, _seen))
+        return http_errors
 
-        return []
+    def _is_http_transport_failure(self, e: BaseException) -> bool:
+        """Whether `e` is an HTTP transport error or an MCP error wrapping one."""
+        return _is_http_transport_error(e) or (
+            is_mcp_connection_closed_error(e) and bool(self._extract_http_errors_from_exception(e))
+        )
 
     def _select_cleanup_transport_error(self, error: BaseException) -> Exception | None:
         """Select a cleanup transport error for specialized handling."""
@@ -1364,7 +1383,9 @@ class _MCPServerWithClientSession(MCPServer, abc.ABC):
             if not http_errors:
                 raise
             selected_http_error = http_errors[0]
-            http_group, remaining_group = error_group.split(_is_http_transport_error)
+            http_group, remaining_group = error_group.split(
+                lambda e: self._is_http_transport_failure(e)
+            )
             assert http_group is not None
             mapped_transport_error = self._user_error_for_request_operation(
                 operation,
@@ -1382,6 +1403,14 @@ class _MCPServerWithClientSession(MCPServer, abc.ABC):
             del selected_http_error
             del http_group
             del remaining_group
+        except Exception as error:
+            # MCP v2 wraps a network error in a connection-closed MCP error
+            # whose cause carries the credential-bearing HTTP request.
+            if not self._is_http_transport_failure(error):
+                raise
+            http_errors = self._extract_http_errors_from_exception(error)
+            transport_error = self._user_error_for_request_operation(operation, http_errors[0])
+            http_errors.clear()
 
         if base_error_group is not None:
             raise base_error_group
@@ -1882,6 +1911,15 @@ class _MCPServerWithClientSession(MCPServer, abc.ABC):
                     f"Failed to call tool '{tool_name}' on MCP server '{self._error_name}': "
                     "Request failed."
                 )
+        except Exception as e:
+            # MCP v2 wraps a network error in a connection-closed MCP error
+            # whose cause carries the credential-bearing HTTP request.
+            if not self._is_http_transport_failure(e):
+                raise
+            http_error = self._extract_http_errors_from_exception(e)[0]
+            transport_error = self._user_error_for_request_operation(
+                f"call tool '{tool_name}'", http_error
+            )
 
         assert transport_error is not None
         self._raise_mapped_transport_error(transport_error, transport_cause)
@@ -3306,6 +3344,15 @@ class MCPServerStreamableHttp(_MCPServerWithClientSession):
                 http_errors.clear()
                 del http_error
                 del unsafe_http_error
+        except Exception as e:
+            # MCP v2 wraps a network error in a connection-closed MCP error
+            # whose cause carries the credential-bearing HTTP request.
+            if not self._is_http_transport_failure(e):
+                raise
+            http_error = self._extract_http_errors_from_exception(e)[0]
+            transport_error = self._user_error_for_request_operation(
+                f"call tool '{tool_name}'", http_error
+            )
 
         assert transport_error is not None
         self._raise_mapped_transport_error(transport_error, transport_cause)
